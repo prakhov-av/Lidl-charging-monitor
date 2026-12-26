@@ -1,6 +1,10 @@
+
 import { TelegramService } from '../services/telegram.service.js';
 import { KVStateStore } from '../services/kv-state-store.js';
-import { MONITOR_CONFIG } from '../config/constants.js';
+import {
+    MONITOR_CONFIG,
+    SCHEDULE_CONFIG,
+} from '../config/constants.js';
 
 export async function handleTelegramUpdate(request, env) {
     const webhookSecret = request.headers.get(
@@ -51,24 +55,40 @@ export async function handleTelegramUpdate(request, env) {
                 MONITOR_CONFIG.enabledKey,
             );
 
-            if (currentState === 'false') {
-                await stateStore.put(MONITOR_CONFIG.baselineKey, 'true');
+            const needsBaseline = currentState !== 'true';
+
+            if (needsBaseline) {
+                await stateStore.put(
+                    MONITOR_CONFIG.baselineKey,
+                    'true',
+                );
             }
 
-            await stateStore.put(MONITOR_CONFIG.enabledKey, 'true');
+            await stateStore.put(
+                MONITOR_CONFIG.enabledKey,
+                'true',
+            );
 
-            const messageText =
-                currentState === 'false'
-                    ? '🟢 <b>Lidl Charging Monitor включён.</b>\n\nСейчас будет выполнена начальная синхронизация состояний. Уведомления начнут поступать при последующих освобождениях разъёмов.'
-                    : '🟢 <b>Lidl Charging Monitor включён.</b>\n\nУведомления об освобождении разъёмов активированы.';
+            const startTime = `${String(SCHEDULE_CONFIG.startHour).padStart(2, '0')}:00`;
+            const endTime = `${String(SCHEDULE_CONFIG.endHour).padStart(2, '0')}:00`;
+
+            const messageText = needsBaseline
+                ? `🟢 <b>Lidl Charging Monitor включён.</b>\n\nНачальная синхронизация состояний будет выполнена при первой плановой проверке в рабочее время (${startTime}–${endTime}, ${SCHEDULE_CONFIG.timezone}).\n\nДо завершения синхронизации уведомления отправляться не будут.`
+                : `🟢 <b>Lidl Charging Monitor уже включён.</b>\n\nПлановые проверки выполняются ежедневно с ${startTime} до ${endTime} (${SCHEDULE_CONFIG.timezone}).`;
 
             await telegramService.sendMessage(messageText);
             break;
         }
 
         case '/stop': {
-            await stateStore.put(MONITOR_CONFIG.enabledKey, 'false');
-            await stateStore.delete(MONITOR_CONFIG.baselineKey);
+            await stateStore.put(
+                MONITOR_CONFIG.enabledKey,
+                'false',
+            );
+
+            await stateStore.delete(
+                MONITOR_CONFIG.baselineKey,
+            );
 
             await telegramService.sendMessage(
                 '🔴 <b>Lidl Charging Monitor выключен.</b>\n\nПроверки источника и уведомления временно остановлены.',
