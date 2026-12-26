@@ -1,3 +1,4 @@
+
 export const CONFIG = Object.freeze({
     source: {
         url: 'https://ladestatistik.de/chemnitz/lidl-limbacher-strasse-31/',
@@ -12,10 +13,18 @@ export const CONFIG = Object.freeze({
 export const CONNECTOR_STATUS = Object.freeze({
     OCCUPIED: 'OCCUPIED',
     AVAILABLE: 'AVAILABLE',
+    OFFLINE: 'OFFLINE',
 });
 
 export const MONITOR_CONFIG = Object.freeze({
     enabledKey: 'monitor:enabled',
     baselineKey: 'monitor:baseline-pending',
+    baselineDateKey: 'monitor:baseline-date',
     defaultEnabled: false,
+});
+
+export const SCHEDULE_CONFIG = Object.freeze({
+    timezone: 'Europe/Berlin',
+    startHour: 7,
+    endHour: 19,
 });

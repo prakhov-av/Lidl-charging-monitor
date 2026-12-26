@@ -1,8 +1,10 @@
+
 import { CONFIG, CONNECTOR_STATUS } from '../config/constants.js';
 
 const STATUS_CLASS_MAP = Object.freeze({
     occupied: CONNECTOR_STATUS.OCCUPIED,
     available: CONNECTOR_STATUS.AVAILABLE,
+    offline: CONNECTOR_STATUS.OFFLINE,
 });
 
 export class LadeStatistikService {
