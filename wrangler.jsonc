@@ -1,7 +1,20 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "lidl-charging-monitor",
-  "main": "src/index.js",
-  "compatibility_date": "2026-12-26",
-  "workers_dev": true
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "lidl-charging-monitor",
+	"main": "src/index.js",
+	"compatibility_date": "2026-12-26",
+	"workers_dev": true,
+
+	"kv_namespaces": [
+		{
+			"binding": "CONNECTOR_STATES",
+			"id": "61ffd63b02a74be799d5f336384ef8b0"
+		}
+	],
+
+	"triggers": {
+		"crons": [
+			"* * * * *"
+		]
+	}
 }
