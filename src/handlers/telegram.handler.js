@@ -1,4 +1,3 @@
-
 import { TelegramService } from '../services/telegram.service.js';
 import { KVStateStore } from '../services/kv-state-store.js';
 import {
@@ -79,11 +78,18 @@ export async function handleTelegramUpdate(request, env) {
         return Response.json({ ok: true });
     }
 
-    const command = message.text
-        .trim()
-        .split(/\s+/)[0]
-        .split('@')[0]
-        .toLowerCase();
+    const messageText = message.text.trim();
+    const normalizedText = messageText.toLowerCase();
+
+    // Обработка кнопок постоянной клавиатуры.
+    const command = normalizedText === '▶️ старт'
+        ? '/start'
+        : normalizedText === '⏹ стоп'
+            ? '/stop'
+            : messageText
+                .split(/\s+/)[0]
+                .split('@')[0]
+                .toLowerCase();
 
     const telegramService = new TelegramService(
         env.TELEGRAM_BOT_TOKEN,
@@ -108,9 +114,7 @@ export async function handleTelegramUpdate(request, env) {
                     ? '🔴 <b>Зарядная станция сегодня не работает.</b>\n\nВоскресенье — выходной. Мониторинг не запущен.'
                     : `🔴 <b>Мониторинг сейчас недоступен.</b>\n\nЗапуск разрешён только с понедельника по субботу, с ${startTime} до ${endTime} (${SCHEDULE_CONFIG.timezone}).\n\nМониторинг не запущен.`;
 
-                await telegramService.sendMessage(
-                    messageText,
-                );
+                await telegramService.sendMessage(messageText);
 
                 break;
             }
