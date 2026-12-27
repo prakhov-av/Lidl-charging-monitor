@@ -28,30 +28,59 @@ function getBerlinDateTime(date = new Date()) {
             .map(part => [part.type, part.value]),
     );
 
+    const localDate = `${values.year}-${values.month}-${values.day}`;
+
     return {
         hour: Number(values.hour),
-        date: `${values.year}-${values.month}-${values.day}`,
+        date: localDate,
+        weekday: new Date(
+            `${localDate}T00:00:00.000Z`,
+        ).getUTCDay(),
     };
+}
+
+function isWorkingTime(berlinTime) {
+    return (
+        SCHEDULE_CONFIG.workingDays.includes(berlinTime.weekday) &&
+        berlinTime.hour >= SCHEDULE_CONFIG.startHour &&
+        berlinTime.hour < SCHEDULE_CONFIG.endHour
+    );
+}
+
+async function stopMonitoring(stateStore) {
+    await stateStore.put(
+        MONITOR_CONFIG.enabledKey,
+        'false',
+    );
+
+    await stateStore.delete(
+        MONITOR_CONFIG.baselineKey,
+    );
+
+    await stateStore.delete(
+        MONITOR_CONFIG.sessionDateKey,
+    );
 }
 
 async function runMonitor(env) {
     const berlinTime = getBerlinDateTime();
 
-    // Проверяем рабочее окно до обращения к KV.
-    if (
-        berlinTime.hour < SCHEDULE_CONFIG.startHour ||
-        berlinTime.hour >= SCHEDULE_CONFIG.endHour
-    ) {
-        console.info('Outside monitoring hours. Skipping scheduled check.', {
-            timezone: SCHEDULE_CONFIG.timezone,
-            localHour: berlinTime.hour,
-        });
+    // Расписание проверяется до любых обращений к KV и источнику.
+    if (!isWorkingTime(berlinTime)) {
+        console.info(
+            'Outside monitoring schedule. Skipping scheduled check.',
+            {
+                timezone: SCHEDULE_CONFIG.timezone,
+                localHour: berlinTime.hour,
+                weekday: berlinTime.weekday,
+            },
+        );
+
         return;
     }
 
     const stateStore = new KVStateStore(env.CONNECTOR_STATES);
 
-    // Проверяем, включён ли мониторинг командой /start.
     const monitoringEnabled = await stateStore.get(
         MONITOR_CONFIG.enabledKey,
     );
@@ -62,32 +91,56 @@ async function runMonitor(env) {
             : monitoringEnabled === 'true';
 
     if (!isEnabled) {
-        console.info('Monitoring is stopped. Skipping scheduled check.');
+        console.info(
+            'Monitoring is stopped. Skipping scheduled check.',
+        );
+
         return;
     }
 
-    const baselinePending = await stateStore.get(
+    // Сессия мониторинга действует только в день запуска.
+    const sessionDate = await stateStore.get(
+        MONITOR_CONFIG.sessionDateKey,
+    );
+
+    if (sessionDate !== berlinTime.date) {
+        await stopMonitoring(stateStore);
+
+        console.info(
+            'Monitoring session expired. New /start is required.',
+            {
+                sessionDate,
+                currentDate: berlinTime.date,
+            },
+        );
+
+        return;
+    }
+
+    const baselineMode = await stateStore.get(
         MONITOR_CONFIG.baselineKey,
     );
 
-    const lastBaselineDate = await stateStore.get(
-        MONITOR_CONFIG.baselineDateKey,
-    );
+    const connectorData =
+        await ladeStatistikService.getConnectorStatuses();
 
-    // Первая проверка нового дня всегда выполняется без уведомлений.
-    const needsBaseline =
-        baselinePending === 'true' ||
-        lastBaselineDate !== berlinTime.date;
-
-    const connectorData = await ladeStatistikService.getConnectorStatuses();
-
-    // Если хотя бы один разъём OFFLINE, не обрабатываем ни один разъём.
-    const offlineConnectors = Object.entries(connectorData.connectors)
-        .filter(([, connector]) => connector.status === CONNECTOR_STATUS.OFFLINE)
+    // Если хотя бы один разъём OFFLINE,
+    // обработка обоих разъёмов приостанавливается.
+    // После восстановления потребуется тихая синхронизация.
+    const offlineConnectors = Object.entries(
+        connectorData.connectors,
+    )
+        .filter(
+            ([, connector]) =>
+                connector.status === CONNECTOR_STATUS.OFFLINE,
+        )
         .map(([connectorId]) => connectorId);
 
     if (offlineConnectors.length > 0) {
-        await stateStore.put(MONITOR_CONFIG.baselineKey, 'true');
+        await stateStore.put(
+            MONITOR_CONFIG.baselineKey,
+            'offline',
+        );
 
         console.warn(
             'One or more connectors are offline. State processing is paused.',
@@ -102,34 +155,98 @@ async function runMonitor(env) {
         env.TELEGRAM_CHAT_ID,
     );
 
+    // Новый запуск по команде /start.
+    // Если разъём уже свободен, уведомляем сразу.
+    // Значение true поддерживается для старых KV-записей.
+    const isStartBaseline =
+        baselineMode === 'start' ||
+        baselineMode === 'true';
+
+    if (isStartBaseline) {
+        const availableConnectors = Object.entries(
+            connectorData.connectors,
+        )
+            .filter(
+                ([, connector]) =>
+                    connector.status === CONNECTOR_STATUS.AVAILABLE,
+            )
+            .map(([connectorId, connector]) => ({
+                connectorId,
+                evseId: connector.evseId,
+            }));
+
+        if (availableConnectors.length > 0) {
+            await telegramService.notifyAvailableConnectors(
+                availableConnectors,
+            );
+
+            await stopMonitoring(stateStore);
+
+            console.info(
+                'Available connectors found during initial synchronization. Monitoring stopped.',
+                { availableConnectors },
+            );
+
+            return;
+        }
+    }
+
+    // При новом запуске или восстановлении после OFFLINE
+    // сохраняем текущие статусы без уведомлений.
+    if (baselineMode === 'start' ||
+        baselineMode === 'true' ||
+        baselineMode === 'offline') {
+
+        const monitorService = new MonitorService(
+            stateStore,
+            telegramService,
+        );
+
+        const results = await monitorService.processStatuses(
+            connectorData.connectors,
+            false,
+        );
+
+        await stateStore.delete(
+            MONITOR_CONFIG.baselineKey,
+        );
+
+        console.info('Baseline synchronization completed.', {
+            mode: baselineMode,
+            checkedAt: connectorData.checkedAt,
+            results,
+        });
+
+        return results;
+    }
+
+    // Обычная проверка после начальной синхронизации.
     const monitorService = new MonitorService(
         stateStore,
         telegramService,
     );
 
-    const notificationsEnabled = !needsBaseline;
-
     const results = await monitorService.processStatuses(
         connectorData.connectors,
-        notificationsEnabled,
+        true,
     );
 
-    if (needsBaseline) {
-        await stateStore.put(
-            MONITOR_CONFIG.baselineDateKey,
-            berlinTime.date,
+    // После уведомления поиск автоматически завершается.
+    const notificationSent = results.some(
+        result => result.notified,
+    );
+
+    if (notificationSent) {
+        await stopMonitoring(stateStore);
+
+        console.info(
+            'Available connector detected. Monitoring stopped automatically.',
         );
-
-        await stateStore.delete(MONITOR_CONFIG.baselineKey);
-
-        console.info('Baseline synchronization completed.', {
-            date: berlinTime.date,
-        });
     }
 
     console.info('Monitoring completed', {
         checkedAt: connectorData.checkedAt,
-        notificationsEnabled,
+        notificationSent,
         results,
     });
 
@@ -140,18 +257,26 @@ export default {
     async fetch(request, env) {
         const url = new URL(request.url);
 
-        if (url.pathname === '/api/status' && request.method === 'GET') {
+        if (
+            url.pathname === '/api/status' &&
+            request.method === 'GET'
+        ) {
             try {
-                const result = await ladeStatistikService.getConnectorStatuses();
+                const result =
+                    await ladeStatistikService.getConnectorStatuses();
 
                 return Response.json(result, {
-                    headers: { 'Cache-Control': 'no-store' },
+                    headers: {
+                        'Cache-Control': 'no-store',
+                    },
                 });
             } catch (error) {
                 console.error('Status API error:', error);
 
                 return Response.json(
-                    { error: 'Failed to retrieve connector statuses' },
+                    {
+                        error: 'Failed to retrieve connector statuses',
+                    },
                     { status: 502 },
                 );
             }
@@ -164,22 +289,33 @@ export default {
             try {
                 return await handleTelegramUpdate(request, env);
             } catch (error) {
-                console.error('Telegram webhook error:', error);
+                console.error(
+                    'Telegram webhook error:',
+                    error,
+                );
 
                 return Response.json(
-                    { error: 'Webhook processing failed' },
+                    {
+                        error: 'Webhook processing failed',
+                    },
                     { status: 500 },
                 );
             }
         }
 
-        return Response.json({ error: 'Not Found' }, { status: 404 });
+        return Response.json(
+            { error: 'Not Found' },
+            { status: 404 },
+        );
     },
 
     async scheduled(controller, env, ctx) {
         ctx.waitUntil(
             runMonitor(env).catch(error => {
-                console.error('Scheduled monitoring failed:', error);
+                console.error(
+                    'Scheduled monitoring failed:',
+                    error,
+                );
             }),
         );
     },

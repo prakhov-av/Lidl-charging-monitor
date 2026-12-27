@@ -19,12 +19,13 @@ export const CONNECTOR_STATUS = Object.freeze({
 export const MONITOR_CONFIG = Object.freeze({
     enabledKey: 'monitor:enabled',
     baselineKey: 'monitor:baseline-pending',
-    baselineDateKey: 'monitor:baseline-date',
+    sessionDateKey: 'monitor:session-date',
     defaultEnabled: false,
 });
 
 export const SCHEDULE_CONFIG = Object.freeze({
     timezone: 'Europe/Berlin',
     startHour: 7,
-    endHour: 19,
+    endHour: 20,
+    workingDays: [1, 2, 3, 4, 5, 6],
 });

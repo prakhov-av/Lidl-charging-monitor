@@ -1,3 +1,4 @@
+
 export class TelegramService {
     constructor(botToken, chatId) {
         if (!botToken || !chatId) {
@@ -38,15 +39,35 @@ export class TelegramService {
     }
 
     async notifyAvailable({ connectorId, evseId }) {
+        return this.notifyAvailableConnectors([
+            { connectorId, evseId },
+        ]);
+    }
+
+    async notifyAvailableConnectors(connectors) {
+        if (!Array.isArray(connectors) || connectors.length === 0) {
+            throw new Error('Available connectors list is empty');
+        }
+
+        const connectorList = connectors
+            .map(
+                connector =>
+                    `• Разъём <b>${connector.connectorId}</b> — AVAILABLE\n  EVSE: <code>${connector.evseId}</code>`,
+            )
+            .join('\n');
+
         const message = [
             '🔋 <b>Lidl Charging Monitor</b>',
             '',
-            '🟢 <b>Зарядный разъём освободился!</b>',
+            connectors.length === 1
+                ? '🟢 <b>Обнаружен свободный разъём!</b>'
+                : '🟢 <b>Обнаружены свободные разъёмы!</b>',
             '',
-            `Разъём: <b>${connectorId}</b>`,
-            `EVSE: <code>${evseId}</code>`,
+            connectorList,
             '',
             '📍 Lidl, Limbacher Straße 31, Chemnitz',
+            '',
+            'Мониторинг автоматически остановлен.',
         ].join('\n');
 
         return this.sendMessage(message);
