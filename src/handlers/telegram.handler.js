@@ -1,9 +1,15 @@
+
 import { TelegramService } from '../services/telegram.service.js';
+import { LadeStatistikService } from '../services/ladestatistik.service.js';
 import { KVStateStore } from '../services/kv-state-store.js';
 import {
+    CONFIG,
+    CONNECTOR_STATUS,
     MONITOR_CONFIG,
     SCHEDULE_CONFIG,
 } from '../config/constants.js';
+
+const ladeStatistikService = new LadeStatistikService();
 
 function getBerlinDateTime(date = new Date()) {
     const parts = new Intl.DateTimeFormat('en-GB', {
@@ -37,6 +43,41 @@ function isWorkingTime(berlinTime) {
         SCHEDULE_CONFIG.workingDays.includes(berlinTime.weekday) &&
         berlinTime.hour >= SCHEDULE_CONFIG.startHour &&
         berlinTime.hour < SCHEDULE_CONFIG.endHour
+    );
+}
+
+async function stopMonitoring(stateStore) {
+    await stateStore.put(
+        MONITOR_CONFIG.enabledKey,
+        'false',
+    );
+
+    await stateStore.delete(
+        MONITOR_CONFIG.baselineKey,
+    );
+
+    await stateStore.delete(
+        MONITOR_CONFIG.sessionDateKey,
+    );
+}
+
+function isStartCommand(text) {
+    const normalized = text.trim().toLowerCase();
+    const buttonText = normalized.replace(/[^\p{L}]/gu, '');
+
+    return (
+        normalized.split(/\s+/)[0].split('@')[0] === '/start' ||
+        buttonText === 'старт'
+    );
+}
+
+function isStopCommand(text) {
+    const normalized = text.trim().toLowerCase();
+    const buttonText = normalized.replace(/[^\p{L}]/gu, '');
+
+    return (
+        normalized.split(/\s+/)[0].split('@')[0] === '/stop' ||
+        buttonText === 'стоп'
     );
 }
 
@@ -78,122 +119,175 @@ export async function handleTelegramUpdate(request, env) {
         return Response.json({ ok: true });
     }
 
-    const messageText = message.text.trim();
-    const normalizedText = messageText.toLowerCase();
-
-    // Обработка кнопок постоянной клавиатуры.
-    const command = normalizedText === '▶️ старт'
-        ? '/start'
-        : normalizedText === '⏹ стоп'
-            ? '/stop'
-            : messageText
-                .split(/\s+/)[0]
-                .split('@')[0]
-                .toLowerCase();
-
     const telegramService = new TelegramService(
         env.TELEGRAM_BOT_TOKEN,
         env.TELEGRAM_CHAT_ID,
     );
 
-    switch (command) {
-        case '/start': {
-            const berlinTime = getBerlinDateTime();
+    if (isStartCommand(message.text)) {
+        const berlinTime = getBerlinDateTime();
 
-            // Проверяем разрешённое время запуска.
-            if (!isWorkingTime(berlinTime)) {
-                const startTime =
-                    `${String(SCHEDULE_CONFIG.startHour).padStart(2, '0')}:00`;
+        if (!isWorkingTime(berlinTime)) {
+            const startTime =
+                `${String(SCHEDULE_CONFIG.startHour).padStart(2, '0')}:00`;
 
-                const endTime =
-                    `${String(SCHEDULE_CONFIG.endHour).padStart(2, '0')}:00`;
+            const endTime =
+                `${String(SCHEDULE_CONFIG.endHour).padStart(2, '0')}:00`;
 
-                const isSunday = berlinTime.weekday === 0;
+            const isSunday = berlinTime.weekday === 0;
 
-                const messageText = isSunday
-                    ? '🔴 <b>Зарядная станция сегодня не работает.</b>\n\nВоскресенье — выходной. Мониторинг не запущен.'
-                    : `🔴 <b>Мониторинг сейчас недоступен.</b>\n\nЗапуск разрешён только с понедельника по субботу, с ${startTime} до ${endTime} (${SCHEDULE_CONFIG.timezone}).\n\nМониторинг не запущен.`;
+            const messageText = isSunday
+                ? '🔴 <b>Зарядная станция сегодня не работает.</b>'
+                : `🔴 <b>Монитор сейчас недоступен.</b>\n\nЗапуск разрешён с понедельника по субботу, с ${startTime} до ${endTime}.`;
 
-                await telegramService.sendMessage(messageText);
+            await telegramService.sendMessage(messageText);
 
-                break;
-            }
-
-            const stateStore = new KVStateStore(
-                env.CONNECTOR_STATES,
-            );
-
-            const currentState = await stateStore.get(
-                MONITOR_CONFIG.enabledKey,
-            );
-
-            const currentSessionDate = await stateStore.get(
-                MONITOR_CONFIG.sessionDateKey,
-            );
-
-            const needsBaseline =
-                currentState !== 'true' ||
-                currentSessionDate !== berlinTime.date;
-
-            if (needsBaseline) {
-                await stateStore.put(
-                    MONITOR_CONFIG.baselineKey,
-                    'start',
-                );
-
-                await stateStore.put(
-                    MONITOR_CONFIG.sessionDateKey,
-                    berlinTime.date,
-                );
-
-                await stateStore.put(
-                    MONITOR_CONFIG.enabledKey,
-                    'true',
-                );
-
-                await telegramService.sendMessage(
-                    '🟢 <b>Lidl Charging Monitor запущен.</b>\n\nПроверяю доступность разъёмов. Если один или оба уже свободны, сразу сообщу об этом. Если оба заняты, продолжу проверять их каждую минуту.\n\nПосле обнаружения свободного разъёма мониторинг автоматически остановится.',
-                );
-            } else {
-                await telegramService.sendMessage(
-                    '🟢 <b>Lidl Charging Monitor уже работает.</b>\n\nПоиск свободного разъёма продолжается.',
-                );
-            }
-
-            break;
+            return Response.json({ ok: true });
         }
 
-        case '/stop': {
-            const stateStore = new KVStateStore(
-                env.CONNECTOR_STATES,
+        const stateStore = new KVStateStore(
+            env.CONNECTOR_STATES,
+        );
+
+        const currentState = await stateStore.get(
+            MONITOR_CONFIG.enabledKey,
+        );
+
+        const currentSessionDate = await stateStore.get(
+            MONITOR_CONFIG.sessionDateKey,
+        );
+
+        // Не выполняем повторную начальную проверку,
+        // если монитор уже работает в текущей сессии.
+        if (
+            currentState === 'true' &&
+            currentSessionDate === berlinTime.date
+        ) {
+            await telegramService.sendMessage(
+                '🟢 <b>Монитор уже запущен.</b>',
             );
 
-            await stateStore.put(
-                MONITOR_CONFIG.enabledKey,
-                'false',
-            );
+            return Response.json({ ok: true });
+        }
 
-            await stateStore.delete(
-                MONITOR_CONFIG.baselineKey,
-            );
+        let connectorData;
 
-            await stateStore.delete(
-                MONITOR_CONFIG.sessionDateKey,
+        try {
+            connectorData =
+                await ladeStatistikService.getConnectorStatuses();
+        } catch (error) {
+            console.error(
+                'Initial connector status check failed:',
+                error,
             );
 
             await telegramService.sendMessage(
-                '🔴 <b>Lidl Charging Monitor выключен.</b>\n\nПоиск свободного разъёма отменён. Проверки источника остановлены.',
+                '⚠️ <b>Не удалось проверить разъёмы.</b>',
             );
 
-            break;
+            return Response.json({ ok: true });
         }
 
-        default: {
+        const connectors = connectorData.connectors;
+
+        // Если хотя бы один разъём OFFLINE
+        // или его статус неизвестен, мониторинг не запускаем.
+        const hasOfflineOrUnknown = CONFIG.connectors.some(
+            ({ id }) => {
+                const status = connectors[id]?.status;
+
+                return (
+                    !status ||
+                    status === CONNECTOR_STATUS.OFFLINE ||
+                    (
+                        status !== CONNECTOR_STATUS.OCCUPIED &&
+                        status !== CONNECTOR_STATUS.AVAILABLE
+                    )
+                );
+            },
+        );
+
+        if (hasOfflineOrUnknown) {
             await telegramService.sendMessage(
-                'Доступные команды:\n/start — начать поиск свободного разъёма\n/stop — отменить поиск',
+                '⚠️ <b>Не удалось проверить разъёмы.</b>',
             );
+
+            return Response.json({ ok: true });
         }
+
+        // Если хотя бы один разъём уже свободен,
+        // сообщаем об этом и не запускаем мониторинг.
+        const availableConnectors = CONFIG.connectors
+            .filter(
+                ({ id }) =>
+                    connectors[id].status ===
+                    CONNECTOR_STATUS.AVAILABLE,
+            )
+            .map(({ id, evseId }) => ({
+                connectorId: id,
+                evseId,
+            }));
+
+        if (availableConnectors.length > 0) {
+            await stopMonitoring(stateStore);
+
+            await telegramService.notifyAvailableConnectors(
+                availableConnectors,
+            );
+
+            console.info(
+                'Available connector found during /start. Monitoring not started.',
+                { availableConnectors },
+            );
+
+            return Response.json({ ok: true });
+        }
+
+        // Все разъёмы заняты.
+        // Подготавливаем новую сессию мониторинга.
+        await stateStore.put(
+            MONITOR_CONFIG.baselineKey,
+            'start',
+        );
+
+        await stateStore.put(
+            MONITOR_CONFIG.sessionDateKey,
+            berlinTime.date,
+        );
+
+        await stateStore.put(
+            MONITOR_CONFIG.enabledKey,
+            'true',
+        );
+
+        await telegramService.sendMessage(
+            '🟡 <b>Все разъёмы заняты.</b>\n\n🟢 <b>Монитор запущен.</b>',
+        );
+
+        console.info(
+            'Monitoring started. All connectors are occupied.',
+        );
+
+        return Response.json({ ok: true });
     }
+
+    if (isStopCommand(message.text)) {
+        const stateStore = new KVStateStore(
+            env.CONNECTOR_STATES,
+        );
+
+        await stopMonitoring(stateStore);
+
+        await telegramService.sendMessage(
+            '🔴 <b>Монитор выключен.</b>',
+        );
+
+        return Response.json({ ok: true });
+    }
+
+    await telegramService.sendMessage(
+        'Доступные команды:\nСтарт — начать поиск\nСтоп — отменить поиск',
+    );
 
     return Response.json({ ok: true });
 }
